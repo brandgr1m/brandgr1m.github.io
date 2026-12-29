@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Site editor</title>
+<style>
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; font: 16px system-ui, sans-serif; color: #222; background: #ddd; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; padding: 10px 14px; background: #fff; border-bottom: 1px solid #999; }
+  header label { display: flex; gap: 6px; align-items: center; }
+  button, select, input { font: inherit; }
+  button { padding: 4px 12px; }
+  #status { min-height: 1.3em; margin: 0; padding: 6px 14px; }
+  main { flex: 1; min-height: 0; padding: 0 14px 14px; overflow-y: auto; }
+  dialog { box-sizing: border-box; width: 98vw; height: 97dvh; max-width: none; max-height: none; padding: 12px; }
+  dialog[open] { display: flex; flex-direction: column; gap: 10px; }
+  #screens { flex: 1; min-height: 0; display: flex; gap: 14px; justify-content: center; }
+  #wide { flex: 1; min-width: 0; overflow: hidden; border: 1px solid #999; }
+  /* A real desktop width, shrunk to fit, so it never falls into the phone layout. */
+  #wide iframe { width: 1280px; border: 0; transform-origin: 0 0; }
+  #phone { width: 390px; height: min(100%, 844px); border: 1px solid #999; }
+  canvas { display: block; width: 100%; max-width: 1600px; margin: auto; background: #fff; box-shadow: 0 1px 5px #0005; touch-action: none; cursor: crosshair; }
+</style>
+<header>
+  <label>Page <select id="page"></select></label>
+  <label>Add photos <input type="file" id="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple></label>
+  <label><input type="radio" name="tool" value="move"> Move / resize</label>
+  <label><input type="radio" name="tool" value="pen" checked> Draw</label>
+  <label><input type="radio" name="tool" value="text"> Text</label>
+  <label><input type="radio" name="tool" value="fill"> Fill</label>
+  <label>Color <input type="color" id="color" value="#e6002e"></label>
+  <label>Size <select id="size"><option value=".003">Thin</option><option value=".006" selected>Medium</option><option value=".016">Thick</option></select></label>
+  <button id="remove" disabled>Remove selected</button>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear drawing</button>
+  <button id="taller">Add more space</button>
+  <label>Part of <select id="group"></select></label>
+  <button id="details" disabled>Name / link…</button>
+  <button id="save">Save</button>
+  <button id="preview">Preview</button>
+  <button id="push"><b>Push it live</b></button>
+</header>
+<p id="status" role="status">Loading…</p>
+<main><canvas id="board" width="1600" height="3000" aria-label="Drawing area"></canvas></main>
+<dialog id="look" aria-label="Preview">
+  <div><button id="close">Back to drawing</button> This is only on your computer until you push it.</div>
+  <div id="screens"><div id="wide"><iframe title="Desktop preview"></iframe></div><iframe id="phone" title="Phone preview"></iframe></div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id)
+const canvas = $('board'), ctx = canvas.getContext('2d')
+const say = text => $('status').textContent = text
+const tool = () => document.querySelector('[name=tool]:checked').value
+const pickTool = name => { document.querySelector(`[value=${name}]`).checked = true; render() }
+// Positions are canvas pixels, so adding space never moves anything. Photos stack in array order.
+let marks = [], photos = [], selected = null, picked = [], grab = null, stroke = null
+// Groups tie strokes to their place on the site: the strokes in "work" are the Work link, wherever they are.
+let page = '', saved = '', pageHeight = 0, groups = {}, drawInto = '', dirty = false, working = false
+let history = []
+const remember = () => { dirty = true; history.push({ marks: marks.map(m => ({ ...m })), photos: photos.map(p => ({ ...p })) }) }
+
+const penWidth = m => m.size * canvas.width * (m.scale ?? 1)
+const fontSize = m => (m.size * canvas.width * 3 + 16) * (m.scale ?? 1)
+const fontOf = m => `bold ${fontSize(m)}px system-ui, sans-serif`
+function bounds(list) {
+  const xs = [], ys = []
+  for (const m of list) {
+    for (const [x, y] of m.points) { xs.push(x); ys.push(y) }
+    if (m.text) {
+      ctx.font = fontOf(m)
+      xs.push(m.points[0][0] + ctx.measureText(m.text).width)
+      ys.push(m.points[0][1] - fontSize(m))
+    }
+  }
+  const x = Math.min(...xs), y = Math.min(...ys)
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }
+}
+const inside = (x, y, b, pad = 0) => x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad
+// A fill is a mark whose points form closed loops; starts holds the index where each loop begins.
+function fillPath(m) {
+  const path = new Path2D()
+  m.points.forEach(([x, y], i) => {
+    if (!m.starts.includes(i)) return path.lineTo(x, y)
+    path.closePath()
+    path.moveTo(x, y)
+  })
+  path.closePath()
+  return path
+}
+function touches(m, x, y, reach) {
+  if (m.starts) return ctx.isPointInPath(fillPath(m), x, y, 'evenodd')
+  if (m.text) return inside(x, y, bounds([m]))
+  return m.points.some(([ax, ay], i) => {
+    const [bx, by] = m.points[i + 1] ?? [ax, ay], dx = bx - ax, dy = by - ay
+    const t = Math.min(1, Math.max(0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)))
+    return Math.hypot(ax + t * dx - x, ay + t * dy - y) <= reach + penWidth(m) / 2
+  })
+}
+
+const corners = p => [[p.x, p.y], [p.x + p.w, p.y], [p.x + p.w, p.y + p.h], [p.x, p.y + p.h]]
+const handleSize = () => 14 * canvas.width / canvas.getBoundingClientRect().width
+// The box around the selection. Handwriting gets padding so even a dot leaves room to grab between the corners.
+function frame() {
+  if (!picked.length) return selected
+  const b = bounds(picked), pad = handleSize() * 1.5
+  return { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad }
+}
+
+function render(showHandles = true, showPhotos = true) {
+  const { width: w, height: h } = canvas
+  ctx.fillStyle = '#fff'
+  ctx.fillRect(0, 0, w, h)
+  if (showPhotos) for (const p of photos) ctx.drawImage(p.image, p.x, p.y, p.w, p.h)
+  ctx.lineCap = ctx.lineJoin = 'round'
+  for (const m of marks) {
+    ctx.strokeStyle = ctx.fillStyle = m.color
+    if (m.text) {
+      ctx.font = fontOf(m)
+      ctx.fillText(m.text, ...m.points[0])
+    } else if (m.starts) {
+      const path = fillPath(m)
+      ctx.lineWidth = penWidth(m)
+      ctx.fill(path, 'evenodd')
+      ctx.stroke(path)
+    } else {
+      ctx.lineWidth = penWidth(m)
+      ctx.beginPath()
+      ctx.moveTo(...m.points[0])
+      for (const [x, y] of m.points) ctx.lineTo(x + .01, y) // the nudge makes a single click draw a dot
+      ctx.stroke()
+    }
+  }
+  $('remove').disabled = tool() !== 'move' || !(selected || picked.length)
+  if (showHandles) showGroup()
+  canvas.style.cursor = tool() === 'move' ? 'move' : 'crosshair'
+  if (showHandles && tool() === 'move') {
+    const s = handleSize()
+    ctx.strokeStyle = ctx.fillStyle = '#06f'
+    ctx.lineWidth = s / 5
+    if (picked.length || grab?.box) ctx.setLineDash([s / 2, s / 2])
+    const f = frame()
+    if (f) {
+      ctx.strokeRect(f.x, f.y, f.w, f.h)
+      if (!grab?.box) for (const [x, y] of corners(f)) ctx.fillRect(x - s / 2, y - s / 2, s, s)
+    }
+    if (grab?.box) ctx.strokeRect(grab.box.x, grab.box.y, grab.box.w, grab.box.h)
+    ctx.setLineDash([])
+  }
+}
+
+async function loadPhoto(file) {
+  if (!$('file').accept.split(',').includes(file.type)) return say(`Could not add ${file.name}. Use a JPG, PNG, WebP, GIF or AVIF.`)
+  const image = new Image(), url = URL.createObjectURL(file)
+  image.src = url
+  try {
+    await image.decode()
+  } catch {
+    URL.revokeObjectURL(url)
+    return say(`Could not open ${file.name}. The file may be damaged.`)
+  }
+  const alt = prompt('Describe this photo for people who can\'t see it:')
+  if (alt === null) return
+  const res = await fetch('/photo', { method: 'POST', headers: { 'Content-Type': file.type }, body: file }), reply = await res.text()
+  if (!res.ok) return say(`Could not add ${file.name}: ${reply}.`)
+  const scale = Math.min(1, 700 / image.naturalWidth, 600 / image.naturalHeight)
+  const offset = 60 + photos.length % 8 * 40
+  remember()
+  picked = []
+  const scrolled = canvas.parentElement.scrollTop * canvas.width / canvas.getBoundingClientRect().width
+  selected = { id: reply.replace(/\W+/g, '-'), file: reply, alt: alt.trim(), new: true, image, x: offset, y: Math.min(scrolled + offset, canvas.height - 40), w: image.naturalWidth * scale, h: image.naturalHeight * scale }
+  photos.push(selected)
+  pickTool('move')
+  say('Drag a photo to move it. Drag a blue corner to resize it. Pick Draw to draw on top.')
+}
+
+const at = e => {
+  const r = canvas.getBoundingClientRect()
+  return [(e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height]
+}
+function startMove(e) {
+  const [x, y] = at(e), reach = handleSize(), f = frame()
+  const corner = f ? corners(f).findIndex(([cx, cy]) => Math.abs(cx - x) < reach * .75 && Math.abs(cy - y) < reach * .75) : -1
+  if (corner >= 0) {
+    const [ax, ay] = corners(f)[(corner + 2) % 4]
+    grab = { ax, ay, left: corner === 0 || corner === 3, top: corner < 2, w: f.w, h: f.h, before: picked.map(m => ({ ...m })) }
+  } else {
+    const mark = marks.findLast(m => touches(m, x, y, reach / 2))
+    if (!(picked.length && inside(x, y, f))) picked = mark ? [mark] : []
+    selected = picked.length ? null : photos.findLast(p => inside(x, y, p)) ?? null
+    if (picked.length) {
+      grab = { x, y, from: bounds(picked), points: picked.map(m => m.points) }
+    } else if (selected) {
+      grab = { dx: x - selected.x, dy: y - selected.y }
+    } else {
+      grab = { x, y, box: { x, y, w: 0, h: 0 } }
+    }
+  }
+  canvas.setPointerCapture(e.pointerId)
+  render()
+}
+// Keep an edge on the page so things can always be grabbed again.
+const keepOnPage = (x, y, w, h) => [Math.min(canvas.width - 40, Math.max(40 - w, x)), Math.min(canvas.height - 40, Math.max(40 - h, y))]
+function dragMove(e) {
+  const [x, y] = at(e), p = selected, g = grab
+  if (g.box) {
+    const b = g.box = { x: Math.min(x, g.x), y: Math.min(y, g.y), w: Math.abs(x - g.x), h: Math.abs(y - g.y) }
+    // A stroke counts as boxed when its middle is, so a sloppy box still works.
+    picked = marks.filter(m => { const o = bounds([m]); return inside(o.x + o.w / 2, o.y + o.h / 2, b) })
+    return render()
+  }
+  if (!g.moved) {
+    remember()
+    g.moved = true
+  }
+  if (g.points) {
+    const f = g.from, [nx, ny] = keepOnPage(f.x + x - g.x, f.y + y - g.y, f.w, f.h)
+    picked.forEach((m, i) => m.points = g.points[i].map(([px, py]) => [px + nx - f.x, py + ny - f.y]))
+  } else if ('ax' in g) {
+    // Size from the fixed opposite corner, keeping proportions: how far along the diagonal the pointer is.
+    const along = (g.left ? g.ax - x : x - g.ax) * g.w + (g.top ? g.ay - y : y - g.ay) * g.h
+    const scale = Math.max(along / (g.w ** 2 + g.h ** 2), p ? 40 / Math.min(g.w, g.h) : .1)
+    if (p) {
+      p.w = g.w * scale
+      p.h = g.h * scale
+      p.x = g.left ? g.ax - p.w : g.ax
+      p.y = g.top ? g.ay - p.h : g.ay
+    }
+    picked.forEach((m, i) => {
+      const old = g.before[i]
+      m.points = old.points.map(([px, py]) => [g.ax + (px - g.ax) * scale, g.ay + (py - g.ay) * scale])
+      m.scale = (old.scale ?? 1) * scale
+    })
+  } else {
+    [p.x, p.y] = keepOnPage(x - g.dx, y - g.dy, p.w, p.h)
+  }
+  render()
+}
+canvas.onpointerdown = e => {
+  if (e.button || stroke || grab) return
+  if (tool() === 'move') return startMove(e)
+  if (tool() === 'text' || tool() === 'fill') return
+  const mark = { color: $('color').value, size: +$('size').value, points: [at(e)], ...into() }
+  canvas.setPointerCapture(e.pointerId)
+  stroke = mark
+  remember()
+  marks.push(mark)
+  render()
+}
+canvas.onpointermove = e => {
+  if (!canvas.hasPointerCapture(e.pointerId)) return
+  if (grab) return dragMove(e)
+  if (!stroke) return
+  stroke.points.push(at(e))
+  render()
+}
+canvas.onlostpointercapture = () => { stroke = grab = null; render() }
+function fillAt([px, py]) {
+  const color = $('color').value
+  const line = marks.findLast(m => !m.starts && touches(m, px, py, 0))
+  if (line) {
+    remember()
+    line.color = color
+    return render()
+  }
+  const { width: w, height: h } = canvas
+  render(false, false)
+  const { data } = ctx.getImageData(0, 0, w, h)
+  render()
+  const first = Math.floor(py) * w + Math.floor(px), area = new Uint8Array(w * h), todo = [first]
+  const same = i => [0, 1, 2].every(c => Math.abs(data[i * 4 + c] - data[first * 4 + c]) <= 60)
+  area[first] = 1
+  while (todo.length) {
+    const i = todo.pop(), x = i % w
+    if (x === 0 || x === w - 1 || i < w || i >= w * (h - 1)) return say('That shape has a gap, so the color would leak out. Close the gap with Draw, then try again.')
+    for (const n of [i - 1, i + 1, i - w, i + w]) if (!area[n] && same(n)) { area[n] = 1; todo.push(n) }
+  }
+  // Walk the outline: every exposed pixel side is an edge from one pixel corner to the next, clockwise.
+  const edges = new Map(), W = w + 1
+  const edge = (from, to) => edges.has(from) ? edges.get(from).push(to) : edges.set(from, [to])
+  for (let i = 0; i < area.length; i++) {
+    if (!area[i]) continue
+    const c = Math.floor(i / w) * W + i % w
+    if (!area[i - w]) edge(c, c + 1)
+    if (!area[i + 1]) edge(c + 1, c + 1 + W)
+    if (!area[i + w]) edge(c + 1 + W, c + W)
+    if (!area[i - 1]) edge(c + W, c)
+  }
+  const points = [], starts = []
+  for (const from of edges.keys()) {
+    const loop = []
+    for (let c = from; edges.get(c)?.length; c = edges.get(c).pop()) loop.push([c % W, Math.floor(c / W)])
+    if (loop.length < 12) continue
+    starts.push(points.length)
+    points.push(...loop.filter((_, i) => i % 3 === 0))
+  }
+  if (!points.length) return say('That spot is too small to fill.')
+  // A fill belongs with the line around it.
+  const border = marks.findLast(m => !m.starts && m.group && touches(m, ...points[0], 4))?.group
+  remember()
+  // Fills sit under the lines, and their thin border tucks beneath them so no pale edge shows.
+  marks.splice(marks.findLastIndex(m => m.starts) + 1, 0, { color, size: .0025, points, starts, ...into(border) })
+  render()
+  say('Filled.')
+}
+canvas.onclick = e => {
+  if (tool() === 'fill') return fillAt(at(e))
+  if (tool() !== 'text') return
+  const text = prompt('What should it say?')?.trim()
+  if (!text) return
+  remember()
+  marks.push({ color: $('color').value, size: +$('size').value, points: [at(e)], text, ...into() })
+  render()
+}
+
+const loadPhotos = async files => { for (const file of files) await loadPhoto(file) }
+for (const radio of document.querySelectorAll('[name=tool]')) radio.onchange = () => {
+  render()
+  if (tool() === 'move') say('Drag things to move them. Drag a box around words to pick them up together. Drag a blue corner to resize.')
+  if (tool() === 'fill') say('Pick a color, then click inside a closed shape. Clicking a line recolors it.')
+}
+$('file').onchange = async e => { await loadPhotos([...e.target.files]); e.target.value = '' }
+$('remove').onclick = () => {
+  remember()
+  photos = photos.filter(p => p !== selected)
+  marks = marks.filter(m => !picked.includes(m))
+  selected = null
+  picked = []
+  render()
+}
+ondragover = e => e.preventDefault()
+ondrop = e => { e.preventDefault(); loadPhotos([...e.dataTransfer.files]) }
+addEventListener('paste', e => {
+  const files = [...e.clipboardData.files]
+  if (!files.length) return say('There is no image on the clipboard. Copy one, then paste again.')
+  e.preventDefault()
+  loadPhotos(files)
+})
+$('undo').onclick = () => {
+  if (working || stroke || grab || !history.length) return
+  dirty = true;
+  ({ marks, photos } = history.pop())
+  selected = null
+  picked = []
+  render()
+}
+$('clear').onclick = () => { if (marks.length && confirm('Clear the drawing? The photos stay.')) { remember(); marks = []; picked = []; render() } }
+$('taller').onclick = () => {
+  // shortcut: one canvas, browsers stop near 16000px tall; split into pages if that is ever too small.
+  if (canvas.height >= 15000) return say('That is as tall as the page can go. ')
+  canvas.height += 1000
+  render()
+  say('Added more space at the bottom.')
+}
+
+const into = (group = drawInto) => group ? { group } : {}
+function showGroup() {
+  const has = new Set(picked.map(m => m.group ?? '')), now = picked.length ? (has.size > 1 ? 'mixed' : [...has][0]) : drawInto
+  const option = (value, text) => new Option(text, value, false, value === now)
+  $('group').replaceChildren(option('', 'nothing (just a drawing)'), ...Object.entries(groups).map(([id, g]) => option(id, g.label)), option('new', 'something new…'))
+  if (now === 'mixed') $('group').prepend(option('mixed', '(several things)'))
+  $('group').disabled = !!selected
+  $('details').disabled = !(selected || groups[now])
+}
+const askLink = old => {
+  let link = prompt('Where should it go when clicked? Leave empty for nowhere.', old ?? '')?.trim()
+  if (!link) return link
+  if (!/^(https?:\/\/|mailto:)|^[\w-]+\.(html|pdf)$/.test(link)) link = 'https://' + link
+  if (/\s/.test(link)) { say('That link has a space in it, so it was not used.'); return null }
+  return link
+}
+$('group').onchange = () => {
+  let to = $('group').value
+  if (to === 'mixed') return
+  if (to === 'new') {
+    const label = prompt('What does it say or show?')?.trim()
+    if (!label) return showGroup()
+    to = `new-${Date.now()}`
+    groups[to] = { label, new: true }
+    const href = askLink()
+    if (href) groups[to].href = href
+    dirty = true
+  }
+  if (picked.length) {
+    remember()
+    for (const m of picked) { if (to) m.group = to; else delete m.group }
+    say(to ? `Now part of "${groups[to].label}".` : 'Now just a drawing.')
+  } else {
+    drawInto = to
+    say(to ? `What you draw next is part of "${groups[to].label}".` : 'What you draw next is just a drawing.')
+  }
+  render()
+}
+$('details').onclick = () => {
+  const thing = selected ?? groups[$('group').value], key = selected ? 'alt' : 'label'
+  const words = prompt(selected ? 'Describe this photo for people who can\'t see it:' : 'What does it say? (read aloud to people who can\'t see it)', thing[key])
+  if (words === null) return
+  if (selected) remember()
+  thing[key] = words.trim() || (selected ? '' : thing[key])
+  dirty = true
+  if (thing.new) {
+    const href = askLink(thing.href)
+    if (href) thing.href = href
+    else if (href === '') delete thing.href
+  }
+  render()
+}
+onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !$('look').open) { e.preventDefault(); $('undo').click() } }
+onbeforeunload = e => { if (dirty) e.preventDefault() }
+
+const post = async (path, body, headers) => {
+  const res = await fetch(path, { method: 'POST', body, headers }), reply = await res.text()
+  if (!res.ok) throw new Error(reply)
+  return reply
+}
+// Runs one job at a time and reports what went wrong, keeping the drawing.
+const job = work => async () => {
+  if (working || stroke || grab) return
+  working = true
+  document.querySelector('header').inert = canvas.inert = true
+  try {
+    await work()
+  } catch (error) {
+    say(error instanceof TypeError ? `Could not reach the editor (${error.message}). Is server.py running? Your drawing is still here.` : error.message)
+  }
+  document.querySelector('header').inert = canvas.inert = false
+  working = false
+}
+async function save() {
+  if (!dirty) return
+  for (const m of marks) if (m.text) { ctx.font = fontOf(m); m.w = ctx.measureText(m.text).width }
+  const body = JSON.stringify({ h: pageHeight, groups, photos: photos.map(({ image, ...p }) => p), marks })
+  saved = await post(`/save/${page}`, body, { 'If-Match': saved })
+  dirty = false
+}
+async function open(name) {
+  const res = await fetch(`/page/${name}`)
+  if (!res.ok) throw new Error(await res.text())
+  const data = await res.json()
+  await Promise.all(data.photos.map(async p => {
+    p.image = new Image()
+    p.image.src = `/preview/${p.file}`
+    await p.image.decode().catch(() => { throw new Error(`The photo ${p.file} could not be opened.`) })
+  }))
+  ;({ marks, photos, groups } = data)
+  pageHeight = data.h
+  saved = res.headers.get('ETag')
+  page = name
+  history = []
+  selected = null
+  picked = []
+  drawInto = ''
+  dirty = false
+  canvas.height = Math.min(15000, Math.max(pageHeight, bounds(marks).y + bounds(marks).h || 0, ...photos.map(p => p.y + p.h)) + 200)
+  canvas.parentElement.scrollTop = 0
+  render()
+}
+const PAGES = { home: 'index', work: 'work', education: 'education', projects: 'projects', likes: 'likes', hehe: 'hehe', ugly: 'ugly' }
+$('page').append(...Object.keys(PAGES).map(name => new Option(name[0].toUpperCase() + name.slice(1), name)))
+$('page').onchange = job(async () => {
+  const next = $('page').value
+  try {
+    await save()
+    await open(next)
+    say('Pick Move / resize to change what is there, or draw something new.')
+  } finally {
+    $('page').value = page
+  }
+})
+$('save').onclick = job(async () => { await save(); say('Saved on this computer. Not online yet.') })
+$('preview').onclick = job(async () => {
+  say('Building the preview…')
+  await save()
+  await post('/preview')
+  $('look').showModal()
+  const wide = $('wide').firstElementChild, scale = $('wide').clientWidth / 1280
+  wide.style.transform = `scale(${scale})`
+  wide.style.height = `${$('wide').clientHeight / scale}px`
+  wide.src = $('phone').src = `/preview/${PAGES[page]}.html`
+  say('Saved on this computer. Not online yet.')
+})
+$('close').onclick = () => $('look').close()
+$('push').onclick = job(async () => {
+  say('Checking what changed…')
+  await save()
+  const { pages, waiting } = JSON.parse(await post('/changes'))
+  if (!pages.length && !waiting.length) return say('Everything is already online.')
+  const list = [...pages.map(p => `• ${p}`), ...waiting.map(w => `• waiting from before: ${w}`)].join('\n')
+  if (!confirm(`Put this online for everyone?\n\n${list}`)) return say('Not pushed. Your changes are saved on this computer.')
+  say('Pushing…')
+  say(await post('/push'))
+})
+job(async () => { await open('home'); say('Pick Move / resize to change what is there, or draw something new.') })()
+</script>
+</html>

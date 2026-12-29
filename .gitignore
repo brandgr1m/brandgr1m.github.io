@@ -1,1 +1,5 @@
-drawing-board/
+drawing-board/saves/
+drawing-board/3d-prints/
+drawing-board/preview/
+drawing-board/pages/*.tmp
+__pycache__/
