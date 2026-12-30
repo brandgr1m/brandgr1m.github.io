@@ -3,3 +3,4 @@ drawing-board/3d-prints/
 drawing-board/preview/
 drawing-board/pages/*.tmp
 __pycache__/
+drawing-board/pages/sketch.json

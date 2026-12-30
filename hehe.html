@@ -4,15 +4,37 @@
 <meta name="viewport" content="width=device-width">
 <title>hehe - Anthony</title>
 <meta name="description" content="hehe">
+<script>
+const theme = () => { try { document.documentElement.classList.toggle('dark', localStorage.theme === 'dark') } catch {} }
+theme()
+addEventListener('pageshow', theme)
+addEventListener('storage', theme)
+</script>
 <style>
+  :root { --blue: #4967ab; --link: #2d56d2; }
+  .dark { --blue: #8fabf0; --link: #8fabf0; color-scheme: dark; }
   body { margin: 0; background: #fff; color: #000; }
+  .dark body { background: #161616; color: #f2f2f2; }
+  /* A dark edge, so light ink still shows where it crosses a pale picture. */
+  .dark main svg { filter: drop-shadow(0 0 2px #161616) drop-shadow(0 0 2px #161616); }
+  /* Flips this logo's white box to black, which screen then hides. */
+  .dark img[src="logos/zurich.png"] { filter: invert(1) hue-rotate(180deg); mix-blend-mode: screen; }
   h1, p, figure { margin: 0; }
   svg { display: block; overflow: visible; width: 100%; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
   .fill { fill: currentColor; fill-rule: evenodd; }
   a { color: inherit; }
-  a:hover, a:focus-visible { color: #4967ab; }
+  a:hover, a:focus-visible { color: var(--blue); }
   a:hover path, a:focus-visible path { stroke: currentColor; }
-  :focus-visible { outline: 3px solid #4967ab; outline-offset: 4px; }
+  :focus-visible { outline: 3px solid var(--blue); outline-offset: 4px; }
+  .dark [stroke="#1b45ee"] { stroke: #7a93f5; }
+  .dark text[fill="#1b45ee"] { fill: #7a93f5; }
+  .dark [style*="color:#1b45ee"] { color: #7a93f5 !important; }
+  .dark [stroke="#2d56d2"] { stroke: #89a0e6; }
+  .dark text[fill="#2d56d2"] { fill: #89a0e6; }
+  .dark [style*="color:#2d56d2"] { color: #89a0e6 !important; }
+  .dark [stroke="#4967ab"] { stroke: #9bacd4; }
+  .dark text[fill="#4967ab"] { fill: #9bacd4; }
+  .dark [style*="color:#4967ab"] { color: #9bacd4 !important; }
   /* Positions are the drawing's own, on a 1600 x 2470 page. */
   main { position: relative; max-width: 1000px; margin: auto; aspect-ratio: 1600 / 2470; }
   h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

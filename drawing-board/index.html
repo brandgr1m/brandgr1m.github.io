@@ -328,9 +328,35 @@ $('remove').onclick = () => {
 }
 ondragover = e => e.preventDefault()
 ondrop = e => { e.preventDefault(); loadPhotos([...e.dataTransfer.files]) }
+// Copied strokes stay here across pages, with the names of the groups they belong to.
+let clip = null
+addEventListener('copy', e => {
+  if (!picked.length || $('look').open) return
+  clip = structuredClone({ marks: picked, groups })
+  e.clipboardData.setData('text/plain', 'drawing') // replaces any copied image, so paste knows which came last
+  e.preventDefault()
+  say('Copied. Go to any page and paste it there.')
+})
+function pasteStrokes() {
+  if (working || stroke || grab || $('look').open) return
+  remember()
+  const { marks: copies, groups: names } = structuredClone(clip), b = bounds(copies)
+  const view = canvas.parentElement, k = canvas.width / canvas.getBoundingClientRect().width
+  const dx = (canvas.width - b.w) / 2 - b.x, dy = Math.min((view.scrollTop + view.clientHeight / 2) * k, canvas.height) - b.h / 2 - b.y
+  for (const m of copies) {
+    m.points = m.points.map(([x, y]) => [x + dx, y + dy])
+    if (m.group) groups[m.group] ??= names[m.group]
+  }
+  marks.push(...copies)
+  selected = null
+  picked = copies
+  pickTool('move')
+  say('Pasted. Drag it where you want it, or drag a blue corner to resize it.')
+}
 addEventListener('paste', e => {
   const files = [...e.clipboardData.files]
-  if (!files.length) return say('There is no image on the clipboard. Copy one, then paste again.')
+  if (!files.length && clip) return pasteStrokes()
+  if (!files.length) return say('There is nothing to paste. Copy an image, or pick some strokes and copy them.')
   e.preventDefault()
   loadPhotos(files)
 })
@@ -453,7 +479,7 @@ async function open(name) {
   canvas.parentElement.scrollTop = 0
   render()
 }
-const PAGES = { home: 'index', work: 'work', education: 'education', projects: 'projects', likes: 'likes', hehe: 'hehe', ugly: 'ugly' }
+const PAGES = { home: 'index', work: 'work', education: 'education', projects: 'projects', likes: 'likes', hehe: 'hehe', ugly: 'ugly', sketch: 'index' }
 $('page').append(...Object.keys(PAGES).map(name => new Option(name[0].toUpperCase() + name.slice(1), name)))
 $('page').onchange = job(async () => {
   const next = $('page').value
@@ -488,6 +514,6 @@ $('push').onclick = job(async () => {
   say('Pushing…')
   say(await post('/push'))
 })
-job(async () => { await open('home'); say('Pick Move / resize to change what is there, or draw something new.') })()
+job(async () => { const first = location.hash.slice(1) in PAGES ? location.hash.slice(1) : 'home'; await open(first); $('page').value = first; say('Pick Move / resize to change what is there, or draw something new.') })()
 </script>
 </html>

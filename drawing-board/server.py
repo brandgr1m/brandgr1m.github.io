@@ -45,6 +45,12 @@ def git(*args, error=None):
 
 
 def page_file(name):
+    if name == "sketch":  # a blank page to draw on, never built or pushed
+        file = HERE / "pages/sketch.json"
+        if not file.exists():
+            groups = {"go-dark": {"label": "Button to go dark (seen in light mode)"}, "go-light": {"label": "Button to go light (seen in dark mode)"}}
+            file.write_text(json.dumps({"h": 1290, "groups": groups, "photos": [], "marks": []}))
+        return file
     if name not in PAGES:
         raise Problem("There is no page called that")
     return HERE / "pages" / f"{name}.json"
@@ -139,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0].split("#")[0]
         if path == "/":
             return self.reply(200, (HERE / "index.html").read_bytes(), SERVED[".html"])
-        if path.startswith("/page/") and path[6:] in PAGES:
+        if path.startswith("/page/") and path[6:] in {*PAGES, "sketch"}:
             data = page_file(path[6:]).read_bytes()
             return self.reply(200, data, "application/json", ETag=version(data))
         # Only site files: one optional folder, never drawing-board or anything hidden.

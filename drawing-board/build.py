@@ -1,5 +1,6 @@
 """Turns the drawings in pages/ into the site: python3 drawing-board/build.py [output folder]
 Rewrites every page, so change this file or the drawings, not the pages."""
+import colorsys
 import html
 import json
 import re
@@ -171,15 +172,42 @@ def extras(page):
     return "".join(f"\n  {part}" for part in parts)
 
 
+def night(color):
+    """The same color, light enough to read on the dark page."""
+    h, l, s = colorsys.rgb_to_hls(*(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)))
+    return "#" + "".join(f"{round(c * 255):02x}" for c in colorsys.hls_to_rgb(h, max(l, .72), s))
+
+
+COLORS = sorted({m["color"] for page in PAGES for m in page["marks"]} - {"#000000"})
+NIGHT = "".join(f'''
+  .dark [stroke="{c}"] {{ stroke: {night(c)}; }}
+  .dark text[fill="{c}"] {{ fill: {night(c)}; }}
+  .dark [style*="color:{c}"] {{ color: {night(c)} !important; }}''' for c in COLORS)
+# Runs before anything is drawn, so a dark page never flashes white. It runs again when you come back to a page or switch in another tab.
+THEME = """<script>
+const theme = () => { try { document.documentElement.classList.toggle('dark', localStorage.theme === 'dark') } catch {} }
+theme()
+addEventListener('pageshow', theme)
+addEventListener('storage', theme)
+</script>
+"""
+
 STYLE = """
+  :root { --blue: #4967ab; --link: #2d56d2; }
+  .dark { --blue: #8fabf0; --link: #8fabf0; color-scheme: dark; }
   body { margin: 0; background: #fff; color: #000; }
+  .dark body { background: #161616; color: #f2f2f2; }
+  /* A dark edge, so light ink still shows where it crosses a pale picture. */
+  .dark main svg { filter: drop-shadow(0 0 2px #161616) drop-shadow(0 0 2px #161616); }
+  /* Flips this logo's white box to black, which screen then hides. */
+  .dark img[src="logos/zurich.png"] { filter: invert(1) hue-rotate(180deg); mix-blend-mode: screen; }
   h1, p, figure { margin: 0; }
   svg { display: block; overflow: visible; width: 100%; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
   .fill { fill: currentColor; fill-rule: evenodd; }
   a { color: inherit; }
-  a:hover, a:focus-visible { color: #4967ab; }
+  a:hover, a:focus-visible { color: var(--blue); }
   a:hover path, a:focus-visible path { stroke: currentColor; }
-  :focus-visible { outline: 3px solid #4967ab; outline-offset: 4px; }"""
+  :focus-visible { outline: 3px solid var(--blue); outline-offset: 4px; }""" + NIGHT
 
 PAGE_H = height(HOME)
 HELLO, BTW = fit((0, 0, 650, 800), group(HOME, "hello")), fit((140, 860, 930, 155), group(HOME, "btw"))
@@ -192,6 +220,13 @@ def percent(value):
 
 
 ME_CSS = f"left: {percent((FACE['x'] - ME[0]) / ME[2])}%; top: {percent((FACE['y'] - ME[1]) / ME[3])}%; width: {percent(FACE['w'] / ME[2])}%" if FACE else ""
+
+TOGGLE = json.loads((HERE / "pages/toggle.json").read_text())
+
+
+def switch(mode):
+    return svg(around(TOGGLE[mode]), TOGGLE[mode]).replace("<svg", f'<svg class="when-{mode}"', 1)
+
 
 index = f"""<!DOCTYPE html>
 <html lang="en">
@@ -206,7 +241,14 @@ index = f"""<!DOCTYPE html>
   figure svg {{ position: relative; pointer-events: none; }}
   .me {{ position: absolute; {ME_CSS}; padding: 0; border: 0; background: none; cursor: pointer; transform-origin: bottom; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }}
   .me img {{ display: block; width: 100%; height: auto; }}
+  /* The padding makes it big enough to tap. */
+  .toggle {{ position: absolute; z-index: 1; top: 4px; right: 4px; width: clamp(72px, 7vw, 130px); padding: 12px; box-sizing: content-box; border: 0; background: none; color: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }}
+  .toggle:focus-visible {{ outline-offset: -4px; }}
+  .dark .when-light, :root:not(.dark) .when-dark {{ display: none; }}
+  /* No empty margin beside the drawing here, so it moves down to clear the toggle. */
+  @media (max-aspect-ratio: 14/10) and (min-width: 701px) {{ main {{ margin-top: 44px; }} }}
   @media (max-width: 700px) and (orientation: portrait) {{
+    .toggle {{ width: 96px; }}
     /* The stack is about 2.3 times as tall as it is wide, plus gaps and padding. */
     main {{ aspect-ratio: auto; width: min(100vw - 40px, (100dvh - 100px) / 2.32); padding: 12px 0; display: grid; gap: 12px; }}
     .at {{ position: relative; left: 0; top: 0; width: calc(var(--phone) * 1%); }}
@@ -215,6 +257,7 @@ index = f"""<!DOCTYPE html>
   }}
 </style>
 <body>
+<button class="toggle" role="switch" aria-label="Dark mode">{switch("light")}{switch("dark")}</button>
 <main>
   <h1 class="at" {at(HELLO, 60)}>{svg(HELLO, group(HOME, "hello"), label(HOME, "hello"))}</h1>
   <figure class="at" {at(ME, 75)}>
@@ -237,6 +280,12 @@ index = f"""<!DOCTYPE html>
   </nav>{extras(HOME)}
 </main>
 <script>
+const toggle = document.querySelector('.toggle'), isDark = () => document.documentElement.classList.contains('dark')
+toggle.ariaChecked = isDark()
+toggle.onclick = () => {{
+  toggle.ariaChecked = document.documentElement.classList.toggle('dark')
+  try {{ localStorage.theme = isDark() ? 'dark' : 'light' }} catch {{}}  // blocked storage: it still works on this page
+}}
 const me = document.querySelector('.me') ?? {{}}
 let clicks = 0, last = 0, boom
 me.onclick = e => {{
@@ -338,7 +387,7 @@ built["work.html"] = (f"""<!DOCTYPE html>
   .at > svg {{ position: relative; pointer-events: none; }}
   .in {{ position: absolute; }}
   .in img {{ display: block; width: 100%; }}
-  .pic {{ color: #2d56d2; background: #4967ab; }}
+  .pic {{ color: var(--link); background: #4967ab; }}
   .pic svg {{ position: absolute; right: 0; bottom: calc(100% + 8px); width: 36%; }}
   /* Blending turns the dark picture blue and leaves its white text white. */
   .pic:hover img, .pic:focus-visible img {{ mix-blend-mode: screen; }}
@@ -650,4 +699,7 @@ built["education.html"] = (f"""<!DOCTYPE html>
 
 OUT.mkdir(exist_ok=True)
 for file, page in built.items():
+    page = page.replace("<style>", THEME + "<style>", 1)
+    # Links that leave the site, and PDFs, open in a new tab.
+    page = re.sub(r'(<a [^>]*?)(href="(?:https?://[^"]*|[^"]*\.pdf)")', r'\1\2 target="_blank" rel="noopener"', page)
     (OUT / file).write_text(page)
